@@ -1,0 +1,38 @@
+/data/*
+__pycache__/*
+**/__pycache__/**
+/plots/*
+.DS_Store
+
+# Local Claude Code settings
+.claude/
+
+/data/**
+*.parquet
+**/ARCHIVE/**
+
+**/visualizations/**
+**/*.err
+**/*.log
+**/checkpoints/**
+
+**/graph_forecasting/data/**/*.csv
+**/graph_forecasting/data/**/*.parquet
+**/graph_forecasting/data/**/*.xlsx
+**/graph_forecasting/data/input/maps/germany_regions.shape
+**/graph_forecasting/data/input/maps/vg5000_12-31.utm32s.shape.ebenen
+**/graph_forecasting/data/input/maps/vg250_01-01.gk3.shape.ebenen
+**/graph_forecasting/artifacts/**
+
+**/graph_forecasting/data/output/graphs/**
+
+# Experiment management system
+**/graph_forecasting/slurm_scripts/**
+**/graph_forecasting/slurm_logs/**
+
+# Project-local scratch / temp (TMPDIR points here; replaces global /tmp use)
+/tmp/
+
+# Generated figures + calculations
+/artifacts/
+

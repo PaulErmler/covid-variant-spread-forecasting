@@ -1,0 +1,651 @@
+# Graph Building Pipeline Documentation
+
+This document describes the graph building pipeline for COVID-19 variant data, which creates heterogeneous graphs using PyTorch Geometric's `HeteroData` format.
+
+## Overview
+
+The graph building system creates daily and weekly graphs that represent the spread of COVID-19 variants across different geographic regions in Germany. The graphs combine:
+
+- **Region nodes**: Geographic areas at multiple granularity levels (counties, AMRs, RORs, states)
+- **Variant nodes**: Virus lineages (e.g., Delta, Omicron BA.1, BA.2)
+- **Edges**: Relationships between regions (mobility, distance, neighbourhood) and between regions and variants
+
+## Configuration
+
+All configuration is defined in `config.py`:
+
+### Date Range Settings
+
+```python
+GRAPH_START_DATE = "2021-02"   # Start date for graph building (format: YYYY-WW)
+GRAPH_END_DATE = "2023-12"     # End date for graph building (format: YYYY-WW)
+```
+
+- **Date Format**: Dates are specified in ISO week format (YYYY-WW)
+- **Holdout Split**: Graphs in phase 8 are marked with `is_holdout=True`
+- **Date Conversion**: Week dates are converted to Sundays of those weeks for graph building
+
+### Validation
+
+The `GraphBuilder` validates that:
+1. `GRAPH_START_DATE >= VARIANT_DATA_START_DATE`
+2. `GRAPH_END_DATE <= VARIANT_DATA_END_DATE`
+
+### Temporal Prediction Settings
+
+```python
+# History depth for temporal features
+DAILY_HISTORY_DAYS = 7      # Number of days of history for daily graphs
+WEEKLY_HISTORY_WEEKS = 8    # Number of weeks of history for weekly graphs
+
+# Prediction horizons (configurable lists of time steps ahead)
+DAILY_PREDICTION_HORIZONS = [7, 14, 21, 28, 35, 42, 49, 56]  # days ahead
+WEEKLY_PREDICTION_HORIZONS = [1, 2, 3, 4, 5, 6, 7, 8]        # weeks ahead
+
+# Default values for missing variant data
+DEFAULT_VARIANT_LOGIT_VALUE = 0.0    # For proportion_logit when variant absent (neutral fill)
+DEFAULT_VARIANT_NUMERIC_VALUE = 0.0  # For counts/proportions when variant absent
+
+# Variant edge metadata threshold
+DOMINANT_LOCAL_PROPORTION_THRESHOLD = 0.05  # Threshold for is_dominant_local edge attribute
+```
+
+## COVID-19 Phases
+
+Graphs are annotated with COVID-19 pandemic phases defined in `data/input/covid_phases/phases.csv`:
+
+**Main Phases:**
+- **Phase 3**: Second Wave (2020-40 to 2021-08)
+- **Phase 4**: Third Wave - Alpha (2021-09 to 2021-23)
+- **Phase 5**: Summer Plateau 2021 (2021-24 to 2021-30)
+- **Phase 6**: Fourth Wave - Delta (2021-31 to 2021-51)
+- **Phase 7**: Fifth Wave - Omicron BA.1/BA.2 (2021-52 to 2022-21)
+- **Phase 8**: Sixth Wave - Omicron BA.5 (2022-22 to 2023-30) **[HOLDOUT]**
+
+**Subphases:**
+- **6a, 6b**: Delta (Summer vs Autumn/Winter)
+- **7a, 7b**: Omicron BA.1 vs BA.2
+
+**Holdout Definition:**
+
+All graphs in phase 8 are marked as holdout (`is_holdout=True`). This phase-based approach replaces the previous date-based holdout threshold.
+
+**Phase Attribution:**
+- Each graph (current, history, and future) has `phase` and `subphase` attributes
+- Phases without subphases (3, 4, 5, 8) have an empty string `""` for the subphase attribute
+- Dates outside all phase ranges have both attributes set to `""`
+
+## Graph Structure
+
+### Node Types
+
+| Node Type | Description | Features Source |
+|-----------|-------------|-----------------|
+| `region` | Geographic regions at various levels | `data/output/region_features/` |
+| `variant` | Virus lineages | `data/output/variant_features_lagged/country_features.csv` |
+
+### Edge Types
+
+| Edge Type | Source → Target | Description |
+|-----------|-----------------|-------------|
+| `("region", "mobility", "region")` | Region → Region | Time-varying mobility flows |
+| `("region", "distance", "region")` | Region → Region | Geographic distance between regions |
+| `("region", "neighbourhood", "region")` | Region → Region | Adjacent/neighbouring regions |
+| `("region", "has", "variant")` | Region → Variant | Variant presence in region |
+| `("variant", "in", "region")` | Variant → Region | Reverse of above (symmetric features) |
+
+### Self Edges
+
+Self-loops are automatically included for regions through the mobility edges (regions have internal mobility flows).
+
+## Mixed Granularity Regions
+
+The pipeline supports graphs with regions at different granularity levels:
+
+### Region Hierarchy
+
+From coarse to fine: State/Bundesland (16) → ROR/Raumordnungsregion (96) →
+AMR/Arbeitsmarktregion (223) → County/Kreis (~400). RORs, AMRs, and counties all partition the
+same states.
+
+### RegionSelector
+
+The `RegionSelector` class manages mixed-granularity region selection:
+
+```python
+from graph_building.utilities.region_selector import RegionSelector
+
+selector = RegionSelector()
+
+# Add RORs for specific states (more detailed granularity)
+selector.add_subregions("state", 8, "ror")   # Baden-Württemberg
+selector.add_subregions("state", 7, "ror")   # Rhineland-Palatinate
+selector.add_subregions("state", 10, "ror")  # Saarland
+
+# Fill remaining states at state level (coarse granularity)
+selector.fill("state")
+
+# Verify all counties are covered
+selector.is_complete()  # Raises ValueError if incomplete
+```
+
+### Region Selection Rules
+
+1. **No overlapping selections**: If an AMR is selected, its counties cannot be selected
+2. **No mixed intermediate levels**: AMR and ROR selections cannot coexist within the same state
+3. **Complete coverage**: After calling `fill()`, all counties must be covered either directly or through parent regions
+
+## Edge Building
+
+### CountyEdgeBuilder
+
+The `CountyEdgeBuilder` aggregates county-level edge data to match the region selection:
+
+#### Static Edges (Neighbourhood, Distance)
+
+- **Computed once** during `GraphBuilder` initialization
+- **Neighbourhood**: Binary edges (weight=1) indicating adjacency
+- **Distance**: Geographic distance with aggregation rules:
+  - County ↔ County: Original distance
+  - County ↔ Aggregate: Minimum distance
+  - Aggregate ↔ Aggregate: Average distance
+
+```python
+static_edges = county_edge_builder.generate_static_edges(region_selector)
+# Returns: StaticEdges(neighbourhood_edges, distance_edges)
+```
+
+#### Mobility Edges (Time-varying)
+
+- **Computed per date** 
+- **Aggregation**: Sums county-level mobility flows for aggregated regions
+- Includes self-loops (internal flows)
+
+```python
+mobility_edges = county_edge_builder.generate_mobility_edges(region_selector, date)
+# Returns: MobilityEdges(mobility_edges, feature_columns, metadata_columns, target_columns)
+```
+
+### VariantEdgeBuilder
+
+The `VariantEdgeBuilder` generates edges between regions and variants:
+
+#### Edge Filtering
+
+Edges are included based on thresholds from `config.py`:
+
+```python
+VARIANT_EDGE_MIN_MAX_MOVING_COUNT = 10  # Include if max_moving_count >= 10
+VARIANT_EDGE_MIN_MAX_PROPORTION = 0.05  # OR if max_proportion >= 0.05
+```
+
+This filters out variants with minimal presence in a region.
+
+#### Edge Metadata Attributes
+
+Each region-variant edge includes two metadata attributes:
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `is_dominant_local` | float (0.0/1.0) | True (1.0) if `proportion > DOMINANT_LOCAL_PROPORTION_THRESHOLD` |
+| `num_previous_occurrences` | int | Count of prior weeks this edge existed in the data |
+
+**Configuration:**
+
+```python
+DOMINANT_LOCAL_PROPORTION_THRESHOLD = 0.05  # Threshold for is_dominant_local
+```
+
+**`is_dominant_local` details:**
+- Computed at runtime during graph building
+- Based on the current week's proportion value
+
+**`num_previous_occurrences` details:**
+- Pre-computed during data preparation (in `variant_feature_engineering.py`)
+- Counts the cumulative number of weeks this (region, variant) combination has existed
+- First occurrence has value 0, second has value 1, etc.
+- Not lagged (added to `VARIANT_UNLAGGED_FEATURE_COLUMNS` in config)
+- Useful for tracking how established a variant is in a region
+
+#### Date Alignment
+
+Variant data is weekly (aligned to Sundays):
+- If date is Sunday → uses that week's data
+- If date is Monday-Saturday → uses previous week's data
+
+```python
+variant_edges = variant_edge_builder.generate_variant_edges(region_selector, date)
+# Returns: VariantEdges(variant_edges, feature_columns, metadata_columns, target_columns)
+```
+
+## Node Features
+
+### RegionFeatureBuilder
+
+Generates features for region nodes from daily CSV files:
+
+**Data Sources:**
+- `data/output/region_features/county_region_features.csv`
+- `data/output/region_features/amr_region_features.csv`
+- `data/output/region_features/ror_region_features.csv`
+- `data/output/region_features/state_region_features.csv`
+
+**Feature Types:**
+- **Features**: Numeric columns (e.g., `newly_infected`, `temperature_mean`)
+- **Targets**: Columns ending in `_plus_X` (e.g., `newly_infected_plus_7`)
+- **Metadata**: Identifier columns, dates (stored separately)
+
+### VariantFeatureBuilder
+
+Generates features for variant nodes from country-level aggregated data:
+
+**Data Source:**
+- `data/output/variant_features_lagged/country_features.csv`
+
+**Important Notes:**
+- Uses country-level data (Germany-wide variant features)
+- Weekly data aligned to Sundays
+- Only includes variants that have edges in the current graph (connected variants)
+
+## Temporal Features
+
+### Architecture
+
+The `GraphBuilder` creates temporal data by:
+
+1. Building the **current graph** to determine the node set (regions and variants)
+2. Using `_build_graph_core()` to build **historical graphs** with the same fixed node set
+3. Using `_build_graph_core()` to build **future graphs** with the same fixed node set
+4. Storing full HeteroData objects for history and future (for feeding to ML models)
+5. Extracting tensor shortcuts for quick access to features
+
+### History and Future as HeteroData
+
+Each snapshot contains full historical and future graphs:
+
+```python
+data.history_graphs  # List[HeteroData] - full graphs for each historical date
+data.future_graphs   # List[HeteroData] - full graphs for each future date
+data.history_dates   # List[str] - corresponding historical dates
+data.future_dates    # List[str] - corresponding future dates
+```
+
+Each HeteroData in `history_graphs` and `future_graphs` contains:
+- All node features (region and variant)
+- All edge types (mobility, distance, neighbourhood, has, in)
+- The same node set as the current graph (variants filled with defaults if missing)
+- Phase and subphase attributes for that specific date
+
+### Variant Existence Tracking
+
+Each graph has a `variant_exists` tensor to track which variants actually had data:
+
+```python
+data["variant"].variant_exists  # [num_variants] - True if variant had data at this date
+```
+
+This enables:
+- Identifying newly appearing variants
+- Tracking variant disappearance over time
+- Proper masking during training (ignore missing variants)
+
+### Missing Data Handling
+
+When a variant doesn't have data at a historical or future time point:
+
+| Data Type | Default Value |
+|-----------|---------------|
+| Numeric features (counts, proportions) | `0.0` |
+| Logit features (proportion_logit) | `DEFAULT_VARIANT_LOGIT_VALUE` (`0.0`, neutral fill) |
+| Edge existence | `False` (no edge) |
+| `variant_exists` | `False` |
+
+Variants absent at a given date (not yet emerged, or already gone) are filled with these defaults;
+the `variant_exists` mask and the edge-existence masks let link prediction and loss computation
+ignore them.
+
+### Date Alignment
+
+For variant data (weekly), dates are aligned to Sundays:
+- If the target date is a Sunday, that week's data is used
+- If the target date is Monday-Saturday, the previous Sunday's data is used
+
+This is handled automatically by `get_target_sunday()` in `feature_utils.py`.
+
+## HeteroData Structure
+
+The built graph is a PyTorch Geometric `HeteroData` object:
+
+### Node Data
+
+```python
+# Region nodes
+data["region"].x              # Features tensor [num_regions, num_features]
+data["region"].y              # Targets tensor [num_regions, num_targets]
+data["region"].region_codes   # List of region codes
+data["region"].region_types   # List of region types ("county", "amr", "ror", "state")
+data["region"].metadata_*     # Various metadata attributes
+
+# Variant nodes
+data["variant"].x             # Features tensor [num_variants, num_features]
+data["variant"].y             # Targets tensor [num_variants, num_targets]
+data["variant"].variant_ids   # List of variant names
+data["variant"].variant_exists # Boolean tensor [num_variants] - True if variant has data
+data["variant"].metadata_*    # Various metadata attributes
+```
+
+### Edge Data
+
+```python
+# Region-region edges
+data["region", "mobility", "region"].edge_index     # [2, num_edges]
+data["region", "mobility", "region"].edge_attr      # [num_edges, num_features]
+
+data["region", "distance", "region"].edge_index     # [2, num_edges]
+data["region", "distance", "region"].edge_attr      # [num_edges, num_features]
+
+data["region", "neighbourhood", "region"].edge_index # [2, num_edges]
+data["region", "neighbourhood", "region"].edge_attr  # [num_edges, num_features]
+
+# Region-variant edges
+data["region", "has", "variant"].edge_index         # [2, num_edges]
+data["region", "has", "variant"].edge_attr          # [num_edges, num_features]
+data["region", "has", "variant"].edge_y             # [num_edges, num_targets]
+
+# Variant-region edges (symmetric)
+data["variant", "in", "region"].edge_index          # [2, num_edges]
+data["variant", "in", "region"].edge_attr           # [num_edges, num_features]
+data["variant", "in", "region"].edge_y              # [num_edges, num_targets]
+```
+
+### Graph-level Attributes
+
+```python
+data.date           # Date string (YYYY-MM-DD)
+data.phase          # COVID-19 phase (e.g., "3", "6", "7a", "8")
+data.subphase       # Subphase (e.g., "6a", "7b") or "" if none
+data.is_holdout     # Boolean: True if graph is in phase 8 (holdout phase)
+data.is_weekly      # Boolean indicating if this is a weekly graph
+
+# Column mappings (for interpretability)
+data.region_feature_columns     # List of region feature column names
+data.region_target_columns      # List of region target column names
+data.region_metadata_columns    # List of region metadata column names
+
+data.variant_feature_columns    # List of variant feature column names
+data.variant_target_columns     # List of variant target column names
+data.variant_metadata_columns   # List of variant metadata column names
+
+data.mobility_feature_columns   # List of mobility edge feature columns
+data.distance_feature_columns   # List of distance edge feature columns
+data.neighbourhood_feature_columns  # List of neighbourhood edge feature columns
+data.variant_edge_feature_columns   # List of variant edge feature columns
+data.variant_edge_target_columns    # List of variant edge target columns
+
+# Temporal data - full HeteroData graphs
+data.history_graphs       # List[HeteroData] - complete graphs for historical dates
+data.future_graphs        # List[HeteroData] - complete graphs for future dates
+
+# Temporal metadata
+data.history_dates        # List of historical date strings
+data.future_dates         # List of future date strings
+data.prediction_horizons  # List of prediction horizons used
+```
+
+### Temporal Node Data
+
+Each node type has historical features (inputs) and future features (targets):
+
+```python
+# Region node temporal data
+data["region"].x_history  # [num_regions, num_history_steps, num_features]
+data["region"].y_future   # [num_regions, num_future_steps, num_features]
+
+# Variant node temporal data
+data["variant"].x_history  # [num_variants, num_history_steps, num_features]
+data["variant"].y_future   # [num_variants, num_future_steps, num_features]
+```
+
+**Tensor dimensions:**
+- `num_history_steps`: 7 for daily graphs, 8 for weekly graphs
+- `num_future_steps`: 8 for both (matches prediction horizons length)
+- `num_features`: Same as current features (from `feature_columns`)
+
+### Temporal Edge Data (Dense Format)
+
+Region-variant edge data is stored in dense matrix format for easy link prediction:
+
+```python
+# Dense edge feature matrices [num_regions, num_variants, num_steps, num_features]
+data.region_variant_edge_features_history  # Historical edge features
+data.region_variant_edge_features_future   # Future edge features (targets)
+
+# Edge existence masks [num_regions, num_variants, num_steps]
+data.region_variant_edge_exists_history    # Binary mask: did edge exist historically?
+data.region_variant_edge_exists_future     # Binary mask: will edge exist in future?
+
+# Column mapping
+data.region_variant_edge_feature_columns   # List of edge feature column names
+```
+
+**Usage for link prediction:**
+
+```python
+# Get future edge existence for prediction targets
+future_edges = graph.region_variant_edge_exists_future  # [N_region, N_variant, 8]
+
+# Get edge features for existing edges
+edge_features = graph.region_variant_edge_features_future  # [N_region, N_variant, 8, F]
+
+# Sample negative edges (edges that don't exist)
+negative_mask = ~graph.region_variant_edge_exists_future[:, :, 0]  # At horizon 0
+```
+
+## Validation Assertions
+
+The pipeline includes several validation checks:
+
+### Region Nodes
+
+1. **All region nodes must have edges**: Asserts no disconnected region nodes exist
+   - Checked via neighbourhood, distance, mobility, and variant edges
+   - Raises `AssertionError` if any region has no edges
+
+### Variant Nodes
+
+1. **Only connected variants are included**: Variants without edges are filtered out
+   - The graph only includes variants that have at least one edge to a region
+   - Disconnected variants are logged and excluded
+
+### Edge Building
+
+1. **Non-empty edges**: Asserts that variant edges exist after filtering
+2. **Valid region mappings**: Edges only connect regions in the selection
+
+## Output
+
+### Directory Structure
+
+Graphs are written under `data/output/graphs/` into `daily/` and `weekly/` subfolders as
+`graph_YYYY-MM-DD.pt` files, alongside a `region_selection.png` visualising the selected regions.
+
+### Daily vs Weekly Graphs
+
+- **Daily graphs**: Built for every day from start to end date
+- **Weekly graphs**: Built only for Sundays in the date range
+
+### File Format
+
+Graphs are saved as PyTorch files (`.pt`) using `torch.save()`:
+
+```python
+# Save
+torch.save(graph, "graph_2022-01-16.pt")
+
+# Load
+graph = torch.load("graph_2022-01-16.pt")
+```
+
+## Usage
+
+### Basic Usage
+
+```python
+from graph_building.utilities.region_selector import RegionSelector
+from graph_building.graph_builder import GraphBuilder
+
+# 1. Create region selector
+selector = RegionSelector()
+selector.add_subregions("state", 8, "ror")  # Baden-Württemberg RORs
+selector.fill("state")  # Fill remaining states
+
+# 2. Initialize graph builder
+builder = GraphBuilder(region_selector=selector)
+
+# 3. Build a single graph (weekly configuration)
+graph = builder.build_graph("2022-01-16", is_weekly=True)
+
+# 4. Build a single graph (daily configuration)
+graph = builder.build_graph("2022-01-16", is_weekly=False)
+
+# 5. Or build all graphs (automatically uses correct configuration)
+saved_files = builder.build_all_graphs(
+    output_daily=True,
+    output_weekly=True,
+    verbose=True
+)
+```
+
+### Accessing Temporal Data
+
+```python
+# Load a graph
+import torch
+graph = torch.load("data/output/graphs/weekly/graph_2022-01-16.pt")
+
+# Check temporal configuration
+print(f"Is weekly: {graph.is_weekly}")
+print(f"History dates: {graph.history_dates}")
+print(f"Future dates: {graph.future_dates}")
+print(f"Prediction horizons: {graph.prediction_horizons}")
+
+# Access full historical/future graphs (for feeding to temporal models)
+for i, hist_graph in enumerate(graph.history_graphs):
+    if hist_graph is not None:
+        print(f"History graph {i}: {hist_graph.date}")
+        # hist_graph is a complete HeteroData with all edge types
+
+# Check variant existence
+variant_exists = graph["variant"].variant_exists  # [N] - which variants have data
+print(f"Variants with data: {variant_exists.sum()}/{len(variant_exists)}")
+
+# Access tensor shortcuts for quick feature access
+region_history = graph["region"].x_history  # [N, T_hist, F]
+region_future = graph["region"].y_future    # [N, T_future, F]
+
+variant_history = graph["variant"].x_history  # [N, T_hist, F]
+variant_future = graph["variant"].y_future    # [N, T_future, F]
+
+# Access edge temporal data (dense format for link prediction)
+edge_features_history = graph.region_variant_edge_features_history  # [N_region, N_variant, T_hist, F]
+edge_exists_future = graph.region_variant_edge_exists_future        # [N_region, N_variant, T_future]
+```
+
+### Running the Pipeline
+
+```bash
+python graph_forecasting/graph_building/run_graph_building.py
+```
+
+Edit `run_graph_building.py` to configure:
+- Region selection (in `create_region_selector()`)
+- Output flags (`OUTPUT_DAILY`, `OUTPUT_WEEKLY`)
+
+## Date Utilities
+
+### Year-Week to Sunday
+
+```python
+from graph_building.utilities.date_utils import year_week_to_sunday
+
+sunday = year_week_to_sunday("2022-30")  # Returns datetime for Sunday of week 30
+```
+
+### Generate Date Range
+
+```python
+from graph_building.utilities.date_utils import generate_weekly_date_range
+
+sundays = generate_weekly_date_range("2021-01", "2023-12")
+# Returns list of Sunday dates: ['2021-01-10', '2021-01-17', ...]
+```
+
+### Check Holdout Status
+
+```python
+from graph_building.utilities.date_utils import is_holdout
+
+is_holdout("2022-07-24", "2022-30")  # False
+is_holdout("2022-07-31", "2022-30")  # True (Sunday of week 30)
+```
+
+### Get Historical Dates
+
+```python
+from graph_building.utilities.feature_utils import get_historical_dates
+
+# Get 7 days of history (daily config)
+dates = get_historical_dates("2022-01-16", num_steps=7, step_days=1)
+# Returns: ['2022-01-09', '2022-01-10', ..., '2022-01-15']
+
+# Get 8 weeks of history (weekly config)
+dates = get_historical_dates("2022-01-16", num_steps=8, step_days=7)
+# Returns: ['2021-11-21', '2021-11-28', ..., '2022-01-09']
+```
+
+### Get Future Dates
+
+```python
+from graph_building.utilities.feature_utils import get_future_dates
+
+# Get future dates for daily prediction horizons
+dates = get_future_dates("2022-01-16", horizons=[7, 14, 21], step_days=1)
+# Returns: ['2022-01-23', '2022-01-30', '2022-02-06']
+
+# Get future dates for weekly prediction horizons
+dates = get_future_dates("2022-01-16", horizons=[1, 2, 3], step_days=7)
+# Returns: ['2022-01-23', '2022-01-30', '2022-02-06']
+```
+
+## Error Handling
+
+Common errors and their causes:
+
+| Error | Cause | Solution |
+|-------|-------|----------|
+| `GRAPH_START_DATE must be >= VARIANT_DATA_START_DATE` | Graph date range exceeds variant data | Adjust `GRAPH_START_DATE` in config |
+| `Graph is incomplete: X counties are not covered` | Region selection doesn't cover all counties | Call `selector.fill()` or add missing regions |
+| `No data found for region X on date Y` | Missing data in region features CSV | Verify data files exist for the date range |
+| `No variant edges found after filtering` | All variants filtered out by thresholds | Lower `VARIANT_EDGE_MIN_*` thresholds in config |
+| `Found X disconnected region nodes` | Regions without any edges | Check edge data files and thresholds |
+
+## Build Flow
+
+`GraphBuilder` drives the build: a `RegionSelector` fixes the mixed-granularity region set, then
+`CountyEdgeBuilder` (mobility/distance/neighbourhood), `RegionFeatureBuilder` (county/AMR/ROR/state
+features), and `VariantFeatureBuilder` (country-level variant features) supply edges and node
+features. `VariantEdgeBuilder` adds the threshold-filtered region↔variant `has`/`in` edges.
+`build_graph()` / `_build_graph_core()` then build the current graph (fixing the node set), the
+history and future graphs on that same node set, extract tensor shortcuts, and fill absent variants
+with defaults plus a `variant_exists` mask. The result is a PyG `HeteroData` object saved as a
+`.pt` file per date under `data/output/graphs/{daily,weekly}/`.
+
+
+## Related Documentation
+
+- `utilities/utilities.mkd` - RegionSelector documentation
+- `utilities/region_feature_builder.py`, `utilities/variant_feature_builder.py` - Feature builders
+- `utilities/feature_utils.py` - Date utilities and column classification
+- `graph_builder.py` - Main graph building logic (including temporal features)
+- `config.py` - All configuration parameters
+

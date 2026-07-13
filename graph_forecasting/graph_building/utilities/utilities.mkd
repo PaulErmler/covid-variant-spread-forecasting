@@ -1,0 +1,72 @@
+# Graph Building Utilities
+
+## RegionSelector
+
+The `RegionSelector` class manages region selection across multiple granularity levels (counties, AMRs, RORs, and states) for building graphs from COVID-19 data.
+
+### Purpose
+
+The RegionSelector ensures that:
+- No region appears multiple times in the hierarchy (e.g., if an AMR is selected, its counties cannot be selected separately)
+- AMR and ROR selections cannot coexist within the same state (enforcing a single granularity per state)
+- All counties are eventually covered either directly or through parent regions
+
+### Key Features
+
+#### Region Hierarchy
+
+The German administrative hierarchy is:
+- **State** (Bundesland) - 16 states
+  - **ROR** (Raumordnungsregion) - 96 spatial planning regions
+  - **AMR** (Arbeitsmarktregion) - 223 labor market regions
+  - **County** (Kreis) - ~400 counties
+
+Counties are subregions of states, AMRs, and RORs. AMRs and RORs are subregions of states.
+
+#### Core Methods
+
+- **`add_regions(region_selection)`**: Add regions to the selection, with automatic conflict detection
+- **`add_subregions(parent_type, parent_codes, child_level)`**: Add all subregions of a given type from specified parent(s)
+  - Example: `add_subregions("state", 8, "ror")` adds all RORs in Baden-Württemberg
+- **`fill(level)`**: Automatically fill missing regions at the specified level (state, ror, amr, or county)
+  - Determines which states are fully covered and adds missing regions
+  - Automatically calls `is_complete()` at the end to verify completeness
+- **`is_complete()`**: Checks if all counties are covered (directly or through parent regions)
+  - Raises `ValueError` with details if incomplete
+- **`get_selected_regions()`**: Returns only explicitly selected regions
+- **`get_all_selected_region_codes()`**: Returns all region codes including those implied by hierarchy
+  - Useful for filtering data - if a state is selected, returns all counties in that state
+
+### Usage Example
+
+```python
+from graph_building.utilities.region_selector import RegionSelector
+
+# Create selector
+selector = RegionSelector()
+
+# Add all RORs for Baden-Württemberg (state 8)
+selector.add_subregions("state", 8, "ror")
+
+# Fill remaining states at state level
+selector.fill("state")
+
+# Verify completeness
+assert selector.is_complete()  # Raises ValueError if incomplete
+
+# Get all counties covered (for data filtering)
+all_codes = selector.get_all_selected_region_codes()
+counties = all_codes["county"]  # All counties in selected regions
+```
+
+### Conflict Prevention
+
+The selector automatically prevents:
+- Selecting counties when their AMR/ROR/state is already selected
+- Selecting AMRs/RORs when their state is already selected
+- Mixing AMR and ROR selections within the same state
+
+### Completeness Checking
+
+After calling `fill()`, the selector automatically verifies that all counties are covered. This ensures the graph includes complete geographic coverage for analysis.
+

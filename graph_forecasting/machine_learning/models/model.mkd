@@ -1,0 +1,260 @@
+# Models Documentation
+
+This document summarizes the model architecture, components, and design patterns used in the COVID-19 variant prediction system.
+
+## Overview
+
+The models are built around a **heterogeneous graph attention network (HeteroGAT)** architecture that operates on bipartite graphs with two node types:
+- **Region nodes**: Geographic areas (e.g., countries, states)
+- **Variant nodes**: COVID-19 variants
+
+The models support **multi-task learning** with three task types:
+1. **Node prediction**: Predict future features for region or variant nodes
+2. **Link prediction**: Predict future edge existence between regions and variants
+3. **Edge attribute prediction**: Predict future edge features
+
+## Pipeline
+
+Forward pass: `HeteroData` → feature extraction (select input columns by index, Z-score normalize)
+→ `VariantGATEncoder` (`MLPPreprocessing` per node type, then a `HeteroGATBlock` of GATv2Conv layers
+with BatchNorm/PReLU/residuals, then L2 normalization) → task-specific decoders (`NodeDecoder`,
+`LinkPredictionDecoder`/`DotProductLinkDecoder`/`CosineLinkDecoder`, `EdgeAttributeDecoder`)
+→ per-task predictions.
+
+## Model Variants
+
+All models are created through the factory (see below) and share the abstract base classes.
+
+### 1. VariantGNN (`variant_gnn.py`)
+
+The standard heterogeneous multi-task model for single-timestep prediction. Processes one graph
+snapshot (region + variant nodes) and predicts future values.
+
+```python
+model = VariantGNN(
+    tasks=[...],
+    region_input_indices=[0, 1, 2],
+    variant_input_indices=[0, 1],
+    edge_input_indices=[0],
+    hidden_dim=64,
+    num_gat_layers=4,
+    training_config=training_config,
+)
+```
+
+### 2. VariantGNN_LSTM (`variant_gnn_lstm.py`)
+
+Extends `VariantGNN` with LSTM layers for temporal processing over a sequence of historical graphs.
+
+**Architecture additions:**
+- LSTM layers over the sequence of graph embeddings
+- Skip connections from raw features
+- `window_size` parameter for history length
+
+```python
+model = VariantGNN_LSTM(
+    tasks=[...],
+    window_size=8,  # Process 8 historical graphs
+    ...
+)
+```
+
+### 3. BaseGCN / BaseGCN_LSTM (`base_gcn.py`, `base_gcn_lstm.py`)
+
+Region-only baselines after Panagopoulos et al. (2020): a GCN (and its temporal LSTM variant) that
+operate on region nodes/edges without variant nodes. Use the `PaperPredictionHead` and their own
+raw-feature skip connections.
+
+### 4. LastModel (`persistence.py`)
+
+A persistence/naive baseline that predicts the current value for all future horizons. No training required.
+
+## Base Models (`abstract_gnn_model.py`, `abstract_variant_gat.py`)
+
+`AbstractGNNModel` is the shared PyTorch Lightning base; `AbstractVariantGAT` extends it with the
+region+variant GAT machinery that `VariantGNN` and `VariantGNN_LSTM` build on. Together they provide:
+
+### Responsibilities
+
+1. **Task management**: Stores tasks and creates appropriate decoders
+2. **Feature extraction**: Selects features by index and normalizes them
+3. **Normalization**: Applies Z-score normalization using stored statistics
+4. **Loss computation**: Aggregates losses across all tasks
+5. **Training/validation steps**: Implements PyTorch Lightning hooks
+6. **Metrics**: Tracks and logs per-task metrics
+
+### Key Methods
+
+| Method | Description |
+|--------|-------------|
+| `set_normalization_stats(stats)` | Set normalization statistics from a dict |
+| `_create_decoders()` | Create task-specific decoders |
+| `_extract_features(graph)` | Extract and normalize features from graph |
+| `_compute_loss(predictions, graph)` | Compute total and per-task losses |
+| `training_step(batch, batch_idx)` | PyTorch Lightning training step |
+| `validation_step(batch, batch_idx)` | PyTorch Lightning validation step |
+
+## Normalization
+
+### How It Works
+
+Features are normalized using **Z-score normalization** (standardization):
+
+```
+normalized = (x - mean) / (std + ε)
+```
+
+Where `ε = 1e-8` prevents division by zero.
+
+### Normalization Flow
+
+1. **Statistics computation** (`compute_normalization_stats` in `data/dataloader.py`):
+   - Computed **only from training data** to prevent data leakage
+   - Computes per-feature mean and std across all nodes and all training graphs
+   - Returns dict with `region_mean`, `region_std`, `variant_mean`, `variant_std`
+
+2. **Statistics storage** (in model):
+   - Statistics are stored as **registered buffers** (not parameters)
+   - Buffers are saved/loaded with model checkpoints
+   - Initialized to identity (mean=0, std=1) until set
+
+3. **Application** (in `_extract_features`):
+   - Applied during forward pass, before encoder
+   - Same normalization used for training and inference
+
+### Setting Normalization Stats
+
+```python
+from machine_learning.data import compute_normalization_stats
+
+# Compute from training graphs only
+stats = compute_normalization_stats(
+    train_graphs, 
+    model.region_input_indices, 
+    model.variant_input_indices
+)
+
+# Apply to model
+model.set_normalization_stats(stats)
+```
+
+Normalization is per-feature because features (population, case count, variant prevalence, …) live
+on very different scales.
+
+## Components (`components.py`)
+
+### MLPPreprocessing
+
+2-layer MLP that projects raw features to hidden dimension:
+```
+Input → Linear → PReLU → Linear → PReLU → Output
+```
+
+### HeteroGATBlock
+
+Multi-layer heterogeneous graph attention:
+- **GATv2Conv** for each edge type (more expressive than GATConv)
+- **Edge types handled**:
+  - `region → region`: mobility, distance, neighbourhood
+  - `region ↔ variant`: has/in edges
+- **Features**: BatchNorm, PReLU activation, residual connections
+
+### VariantGATEncoder
+
+Combines preprocessing + message passing (the region-only baselines use `BaseGCNSumEncoder` /
+`BaseGATEncoder` instead):
+```python
+region_h = region_preprocessing(region_features)
+variant_h = variant_preprocessing(variant_features)
+region_emb, variant_emb = gat_block(region_h, variant_h, edges)
+region_emb = F.normalize(region_emb, p=2)  # L2 normalize
+variant_emb = F.normalize(variant_emb, p=2)
+```
+
+### Decoders
+
+All decoders optionally concatenate original features with learned embeddings (`concat_original_features=True`).
+
+| Decoder | Input | Output Shape |
+|---------|-------|--------------|
+| `NodeDecoder` | node_emb [+ node_features] | `[N, H, F]` (region or variant nodes) |
+| `LinkPredictionDecoder` | region_emb, variant_emb, dot_product, edge_exists | `[N_r, N_v, H]` |
+| `DotProductLinkDecoder` | region_emb, variant_emb (dot product only) | `[N_r, N_v, H]` |
+| `CosineLinkDecoder` | region_emb, variant_emb (cosine similarity) | `[N_r, N_v, H]` |
+| `EdgeAttributeDecoder` | region_emb, variant_emb | `[N_r, N_v, H, F]` |
+
+Where: `N_r` = regions, `N_v` = variants, `H` = horizons, `F` = features
+
+## Model Factory (`factory.py`)
+
+Creates models by type string:
+
+Supported `model_type` strings: `"VariantGNN"`, `"VariantGNN_LSTM"`, `"BaseGCN"`,
+`"BaseGCN_LSTM"`, `"LastModel"`.
+
+```python
+from machine_learning.models import create_model
+
+model = create_model(
+    model_type="VariantGNN",  # or "VariantGNN_LSTM", "BaseGCN", "BaseGCN_LSTM", "LastModel"
+    tasks=tasks,
+    region_input_indices=region_indices,
+    variant_input_indices=variant_indices,
+    edge_input_indices=edge_indices,
+    model_config=model_config,
+    training_config=training_config,
+)
+```
+
+## Important Implementation Details
+
+### Feature Index Selection
+
+Models don't use all available features. Instead, they select specific features by index:
+- `region_input_indices`: Which columns from `graph["region"].x` to use
+- `variant_input_indices`: Which columns from `graph["variant"].x` to use
+- `edge_input_indices`: Which columns from edge attributes to use
+
+This allows flexible feature engineering without changing model code.
+
+### Multi-Horizon Prediction
+
+All models predict multiple future horizons simultaneously (e.g., 1, 2, 4, 8 weeks ahead). Decoders output tensors with a horizon dimension.
+
+### Hyperparameters Saved
+
+`save_hyperparameters(ignore=['tasks', 'training_config'])` saves model hyperparameters for reproducibility, excluding non-serializable objects.
+
+### Device Handling
+
+Features are moved to model device in `_extract_features`:
+```python
+device = next(self.parameters()).device
+region_features = graph["region"].x[:, indices].to(device)
+```
+
+### Assertions for Data Quality
+
+`_extract_features` includes assertions to catch NaN/Inf values early:
+```python
+assert not torch.isnan(region_features).any(), "NaN in region features"
+assert not torch.isinf(region_features).any(), "Inf in region features"
+```
+
+## Training Integration
+
+Models integrate with PyTorch Lightning:
+
+```python
+trainer = pl.Trainer(...)
+trainer.fit(model, train_loader, val_loader)
+```
+
+Training configuration (learning rate, scheduler, etc.) is handled by `TrainingConfig` and `OptimizerConfigMixin`.
+
+## Extending the Models
+
+To add a new model variant: inherit from `AbstractVariantGAT` (or `AbstractGNNModel` for a
+region-only model), implement `forward(self, graph) -> Dict[str, Tensor]`, call
+`self._create_decoders()` in `__init__`, and register the type string in `factory.py`.
+

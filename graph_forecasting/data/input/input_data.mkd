@@ -1,0 +1,40 @@
+# Input Data Documentation
+
+Input data for the COVID-19 variant analysis pipeline. Each `input/` subfolder has its own `.mkd`
+with the file-level details; this document covers the cross-cutting processing conventions.
+
+## Layout
+
+`input/` holds one subfolder per data source — `variants/`, `regions/`, `region_features/`,
+`connectedness/`, `maps/`, `covid_phases/`, `socioeconomic_deprivation/` — each documented in its
+own `.mkd`. See `config.py` for the exact paths.
+
+## Variant data (`variants/`)
+
+Raw DAKI sequence parquet (`k5_SARS-CoV-2-Sequenzdaten_Deutschland_DAKI.parquet`); columns are
+described in `variants/variant_data.mkd`. `variant_parsing.py` aggregates it by region level, week,
+and lineage into `data/artifacts/variants_region_aggregated/`
+(`{county,amr,ror,state}_aggregated_variant_data.csv` plus `_data_processing_summary.csv`), each with
+`region`, `lineage`, `CALENDAR_YEAR_WEEK`, and `count` columns.
+
+## Region data (`regions/`)
+
+`raumgliederungen-referenzen-2023.xlsx` maps counties (KRS2023, ~400) to AMRs (KAM2023, 223), RORs
+(KRO2023, 96), and states (BLD2023, 16), with settlement-structure types per level.
+`region_parsing.py` normalises it into `region_mapping.csv`; the column list lives in
+`regions/region_mapping.mkd`.
+
+## COVID-19 phases (`covid_phases/`)
+
+`phases.csv` (columns `phase`, `description`, `start_date`, `end_date`; dates in YYYY-WW) defines the
+pandemic phases that annotate every graph, with phase 8 as the holdout period. The phase/subphase
+ranges are listed in `graph_building/graph_building.mkd`.
+
+## Processing conventions
+
+1. **Berlin consolidation**: districts 11001-11012 are merged into county code `11000`.
+2. **County code normalization**: variant data drops the first leading zero (`07339` → `7339`);
+   the region mapping drops trailing zeros (`1001000` → `1001`).
+3. **State aggregation**: uses `EPI.REPORTING_STATE` directly, so it works even when county codes
+   are missing.
+4. **Validation**: variant records that carry a county code must match the region mapping.
